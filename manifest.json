@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Pinned Tabs Sync",
+  "version": "0.2.0",
+  "description": "Syncs pinned tabs across devices using chrome.storage.sync.",
+  "permissions": [
+    "tabs",
+    "storage"
+  ],
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "homepage_url": "https://github.com/FarzadHayat/pinned-sync"
+}
