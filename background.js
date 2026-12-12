@@ -2,10 +2,16 @@
 // Local tab events write keys; remote key changes are applied one site at a time.
 // Each tab keeps the site it was pinned as (tab id -> origin, in session storage),
 // so navigating inside a pinned tab never changes its identity.
+// Tab ids change on a browser restart, so each pinned tab's last URL is also kept
+// (url -> origin, in local storage) to know restored tabs again. Without it, a pin that
+// redirects to another site (a login page) would look missing and be opened again.
 const PREFIX = "pin:";
 const TOMBSTONE_TTL = 30 * 24 * 3600 * 1000;
 const MAP_KEY = "tabOrigins";
 const ORDER_KEY = "order";
+const RESTORE_KEY = "restoreUrls";
+const FRESH_KEY = "freshTabs";
+const FRESH_MS = 20000;
 
 // Hosts that serve many separate apps under one origin get one pin per first path segment.
 const SHARED_HOSTS = new Set(["www.google.com"]);
@@ -29,6 +35,9 @@ const enqueue = (fn) => {
 
 const getMap = async () => (await chrome.storage.session.get(MAP_KEY))[MAP_KEY] || {};
 const setMap = (map) => chrome.storage.session.set({ [MAP_KEY]: map });
+const getRestore = async () => (await chrome.storage.local.get(RESTORE_KEY))[RESTORE_KEY] || {};
+const keyOf = (tab, map, restore = {}) =>
+  map[tab.id] || restore[tab.pendingUrl || tab.url] || originOf(tab.pendingUrl || tab.url);
 const getRemote = async (origin) => (await chrome.storage.sync.get(PREFIX + origin))[PREFIX + origin];
 
 async function writeRemote(origin, ts) {
@@ -44,13 +53,35 @@ async function writeRemote(origin, ts) {
 const usable = (tab) => tab && !tab.incognito;
 const pinnedTabs = async () => (await chrome.tabs.query({ pinned: true })).filter(usable);
 
+// Remember each pinned tab's current URL, so it is known again after a restart.
+async function saveRestore() {
+  const map = await getMap();
+  const restore = {};
+  for (const t of await pinnedTabs()) {
+    const url = t.pendingUrl || t.url;
+    if (map[t.id] && url) restore[url] = map[t.id];
+  }
+  await chrome.storage.local.set({ [RESTORE_KEY]: restore });
+}
+
+// A tab this extension just opened for a site landed on another site: a redirect.
+// If that other site has its own pin, it is a stale twin from an earlier restart: remove it.
+async function dropRedirectTwin(tab) {
+  const fresh = (await chrome.storage.session.get(FRESH_KEY))[FRESH_KEY] || {};
+  const f = fresh[tab.id];
+  if (!f || Date.now() - f.at > FRESH_MS) return;
+  const landed = originOf(tab.url);
+  if (!landed || landed === f.key) return;
+  if ((await getRemote(landed)) > 0) await writeRemote(landed, -Date.now());
+}
+
 // Record a pinned tab's site. userPin: the user just pinned it, so it beats a tombstone.
 async function register(tab, userPin) {
   if (!usable(tab)) return;
   const map = await getMap();
   let origin = map[tab.id];
   if (!origin) {
-    origin = originOf(tab.pendingUrl || tab.url);
+    origin = keyOf(tab, map, await getRestore());
     if (!origin) return;
     map[tab.id] = origin;
     await setMap(map);
@@ -81,7 +112,7 @@ async function normalWindowId() {
 async function apply(origin, ts) {
   const map = await getMap();
   const tabs = await pinnedTabs();
-  const mine = tabs.filter((t) => (map[t.id] || originOf(t.pendingUrl || t.url)) === origin);
+  const mine = tabs.filter((t) => keyOf(t, map) === origin);
   if (ts > 0) {
     if (mine.length) return;
     const windowId = await normalWindowId();
@@ -93,6 +124,9 @@ async function apply(origin, ts) {
     else tab = await chrome.tabs.create({ windowId, url: origin + "/", pinned: true, active: false });
     map[tab.id] = origin;
     await setMap(map);
+    const fresh = (await chrome.storage.session.get(FRESH_KEY))[FRESH_KEY] || {};
+    fresh[tab.id] = { key: origin, at: Date.now() };
+    await chrome.storage.session.set({ [FRESH_KEY]: fresh });
     await reorder();
   } else {
     for (const t of mine) {
@@ -113,7 +147,7 @@ async function apply(origin, ts) {
 async function localOrder() {
   const map = await getMap();
   const tabs = (await pinnedTabs()).sort((a, b) => a.windowId - b.windowId || a.index - b.index);
-  const keys = tabs.map((t) => map[t.id] || originOf(t.pendingUrl || t.url)).filter(Boolean);
+  const keys = tabs.map((t) => keyOf(t, map)).filter(Boolean);
   return [...new Set(keys)];
 }
 
@@ -142,7 +176,7 @@ async function reorder() {
     byWindow.get(t.windowId).push(t);
   }
   const rank = (t) => {
-    const i = order.indexOf(map[t.id] || originOf(t.pendingUrl || t.url));
+    const i = order.indexOf(keyOf(t, map));
     return i < 0 ? order.length : i;
   };
   for (const tabs of byWindow.values()) {
@@ -154,9 +188,17 @@ async function reorder() {
   }
 }
 
-// Startup/install: pull everything remote, upload local-only pins, drop old tombstones.
+// Startup/install/update: know the open pinned tabs again, pull everything remote,
+// upload local-only pins, drop old tombstones.
 async function initialMerge() {
   await new Promise((r) => setTimeout(r, 5000));
+  const restore = await getRestore();
+  const claimed = {};
+  for (const t of await pinnedTabs()) {
+    const key = keyOf(t, {}, restore);
+    if (key) claimed[t.id] = key;
+  }
+  await setMap(claimed);
   await chrome.storage.sync.remove(["pinned", "pinnedSites", "pin:https://www.google.com"]);
   const all = await chrome.storage.sync.get(null);
   const now = Date.now();
@@ -174,10 +216,12 @@ async function initialMerge() {
   }
   await reorder();
   for (const tab of await pinnedTabs()) await register(tab, false);
+  await saveRestore();
 }
 
 chrome.runtime.onInstalled.addListener((d) => {
-  if (d.reason === "install") enqueue(initialMerge);
+  // An update clears session storage, so the tab map must be rebuilt then too.
+  if (d.reason === "install" || d.reason === "update") enqueue(initialMerge);
 });
 chrome.runtime.onStartup.addListener(() => enqueue(initialMerge));
 
@@ -194,14 +238,21 @@ chrome.tabs.onUpdated.addListener((id, info, tab) => {
   if (info.pinned === true)
     enqueue(async () => {
       await register(tab, true);
+      await saveRestore();
       await pushOrder();
     });
   else if (info.pinned === false)
     enqueue(async () => {
       await release(id);
+      await saveRestore();
       await pushOrder();
     });
-  else if (info.url && tab.pinned) enqueue(() => register(tab, false));
+  else if (info.url && tab.pinned)
+    enqueue(async () => {
+      await register(tab, false);
+      await dropRedirectTwin(tab);
+      await saveRestore();
+    });
 });
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.pinned) enqueue(() => register(tab, false));
@@ -210,6 +261,7 @@ chrome.tabs.onRemoved.addListener((id, info) => {
   if (info.isWindowClosing) return;
   enqueue(async () => {
     await release(id);
+    await saveRestore();
     await pushOrder();
   });
 });

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pinned Tabs Sync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Syncs pinned tabs across devices using chrome.storage.sync.",
   "permissions": [
     "tabs",

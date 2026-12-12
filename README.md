@@ -20,6 +20,7 @@ Chrome sync must be on, signed in to the same Google account on every device. Pl
 - Pinning a tab adds its site. Unpinning or closing it removes the site on your other devices (they unpin, they never close tabs).
 - Sites are tracked by origin, so browsing inside a pinned tab never changes it. Pages on `www.google.com` are tracked per app (`/maps`, `/finance`, ...).
 - Two pins on the same site count as one.
+- Pinned tabs are recognized after a browser restart, even when the site redirects (for example to a login page on another domain), so they are not opened twice.
 - Incognito is not used.
 
 ## Limits
